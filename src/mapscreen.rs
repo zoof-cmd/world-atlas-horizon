@@ -14,6 +14,10 @@ use crate::{ID, KEY_MAP, Mode, SPRITE, State, UNSEEN_COLOR, Ui};
 const PANEL_W: f32 = 140.0;
 const ROW_H: f32 = 12.0;
 
+fn map_text(host: &dyn ClientHost, key: &str, fallback: &str) -> String {
+    host.translate(&format!("world_atlas.map.{key}")).unwrap_or_else(|| fallback.to_string())
+}
+
 /// What a click on the world map lands on.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Hit {
@@ -281,7 +285,7 @@ impl State {
         // Those on the screen, nearest the view's centre first, as many as a frame has time for.
         let until = host.millis() + 2 * crate::DRAW_WORK_MS;
         let mut drawn = 0;
-        for (n, (index, wp)) in self.here_nearest([view.cx, view.cz]).into_iter().enumerate() {
+        for (n, (index, wp)) in self.here_nearest([view.cx, view.cz], usize::MAX).enumerate() {
             if drawn >= crate::MAP_WAYPOINTS || (n % 32 == 31 && host.millis() >= until) {
                 break;
             }
@@ -311,9 +315,9 @@ impl State {
             gfx::player_marker(draw, self.screen_at(view, player.pos[0], player.pos[2]), player.yaw + 180.0, 1.25);
         }
 
-        let below = self.draw_bar(draw, mouse, &mut hits, &mut tip, &mut label);
+        let below = self.draw_bar(host, draw, mouse, &mut hits, &mut tip, &mut label);
         self.draw_explore_panel(draw, below, mouse, &mut hits, &mut tip);
-        self.draw_list(draw, mouse, &mut hits, &mut tip);
+        self.draw_list(host, draw, mouse, &mut hits, &mut tip);
         if inside(self.panel().0, mouse)
             || hits.iter().any(|(hit, r)| !matches!(hit, Hit::Marker(_) | Hit::Structure(_)) && inside(*r, mouse))
         {
@@ -323,7 +327,7 @@ impl State {
         // Where the player is, and what is under the cursor.
         let mut status: Vec<[f32; 4]> = Vec::new();
         if let Some(p) = self.player {
-            let mut line = format!("You  X {}  Y {}  Z {}", p.pos[0].floor(), p.pos[1].floor(), p.pos[2].floor());
+            let mut line = format!("{}  X {}  Y {}  Z {}", map_text(host, "you", "You"), p.pos[0].floor(), p.pos[1].floor(), p.pos[2].floor());
             if let Some((name, x, z)) = self.other_side(p.pos[0], p.pos[2]) {
                 line = format!("{line}   {name}  X {x}  Z {z}");
             }
@@ -351,7 +355,7 @@ impl State {
             }
             if let Some(wp) = hovered.and_then(|i| self.waypoints.get(i)) {
                 line = format!("{line}   {} ({} {} {})", wp.name, wp.pos[0], wp.pos[1], wp.pos[2]);
-                tip = Some("Click: edit this waypoint".into());
+                tip = Some(map_text(host, "edit_tip", "Click: edit this waypoint"));
             }
         } else if let Some(text) = self.tip.take() {
             // The bubble's own words for what the cursor is on.
@@ -363,7 +367,7 @@ impl State {
             draw.fill([2.0, h - 14.0, tw + 8.0, 12.0], PANEL_BG);
             draw.text(&line, [6.0, h - 12.0], 0xFFFF_FFFF, false);
         }
-        let hint = tip.unwrap_or_else(|| "Drag: move   Wheel: zoom   Right-click: waypoint   Space: me".into());
+        let hint = tip.unwrap_or_else(|| map_text(host, "help", "Drag: move   Wheel: zoom   Right-click: waypoint   Space: me"));
         let hint = fit(draw, &hint, (w - tw - 30.0).max(40.0));
         let hw = draw.text_width(&hint);
         if tw + hw + 24.0 < w {
@@ -447,6 +451,7 @@ impl State {
     /// The bar at the top left: which layer, what is shown on the map, the export.
     fn draw_bar(
         &mut self,
+        host: &dyn ClientHost,
         draw: &mut dyn DrawContext,
         mouse: [f32; 2],
         hits: &mut Vec<(Hit, [f32; 4])>,
@@ -466,14 +471,14 @@ impl State {
             at
         };
         // The layer.
-        let surface = if self.dim_info.ceiling { "Roof" } else { "Surface" };
+        let surface = if self.dim_info.ceiling { map_text(host, "roof", "Roof") } else { map_text(host, "surface", "Surface") };
         let now = if self.shown_cave() { "the cave layer" } else { "the surface" };
         let modes = [
-            (Mode::Auto, "Auto", format!("Cave layer under ground, surface above: now {now}")),
+            (Mode::Auto, map_text(host, "auto", "Auto"), format!("Cave layer under ground, surface above: now {now}")),
             (Mode::Surface, surface, "The top of the world, whatever is built on it included".to_string()),
             (
                 Mode::Cave,
-                "Cave",
+                map_text(host, "cave", "Cave"),
                 match self.band {
                     Some(band) => format!("The caves at your height (Y {} to {})", band * 16 - 16, band * 16 + 24),
                     None => "The caves at your height".to_string(),
@@ -481,8 +486,8 @@ impl State {
             ),
         ];
         for (mode, label, words) in modes {
-            let at = place(draw.text_width(label) + 8.0, &mut x, &mut y);
-            let rect = gfx::button(draw, at, label, cfg.mode == mode, mouse, 0x8FB4FF);
+            let at = place(draw.text_width(&label) + 8.0, &mut x, &mut y);
+            let rect = gfx::button(draw, at, &label, cfg.mode == mode, mouse, 0x8FB4FF);
             hits.push((Hit::Mode(mode), rect));
             if inside(rect, mouse) {
                 *tip = Some(words);
@@ -561,7 +566,7 @@ impl State {
             }
         };
         switch(
-            "Biomes",
+            &map_text(host, "biomes", "Biomes"),
             Hit::Toggle("biome_colors"),
             cfg.tints,
             "Grass, leaves and water in their biome's colours".into(),
@@ -593,6 +598,7 @@ impl State {
     /// first, then the other dimensions', greyed.
     fn draw_list(
         &mut self,
+        host: &dyn ClientHost,
         draw: &mut dyn DrawContext,
         mouse: [f32; 2],
         hits: &mut Vec<(Hit, [f32; 4])>,
@@ -604,9 +610,9 @@ impl State {
         let count = self.waypoints.len();
         let (inbox, order) = self.rows();
         let title = if self.search.text.trim().is_empty() {
-            format!("Waypoints ({count})")
+            format!("{} ({count})", map_text(host, "waypoints", "Waypoints"))
         } else {
-            format!("Waypoints ({} of {count})", order.len())
+            format!("{} ({} / {count})", map_text(host, "waypoints", "Waypoints"), order.len())
         };
         draw.text(&title, [panel[0] + 4.0, panel[1] + 4.0], 0xFFFF_D75E, true);
         let right = panel[0] + panel[2];
@@ -635,25 +641,25 @@ impl State {
             draw.text("x", [clear[0] + 3.0, field[1] + 1.0], if over_clear { 0xFFFF_5555 } else { 0xFF90_9090 }, false);
             hits.push((Hit::SearchClear, clear));
             if over_clear {
-                *tip = Some("Clear the search".into());
+                *tip = Some(map_text(host, "clear_search", "Clear the search"));
             }
         } else if focus {
             if (self.now / 300).is_multiple_of(2) {
                 draw.fill([text_x, field[1] + 1.0, 1.0, 10.0], 0xFFD0_D0D0);
             }
         } else {
-            draw.text("Search", [text_x, field[1] + 2.0], 0xFF70_7070, false);
+            draw.text(&map_text(host, "search", "Search"), [text_x, field[1] + 2.0], 0xFF70_7070, false);
         }
         hits.push((Hit::Search, if has_text { [field[0], field[1], field[2] - 11.0, field[3]] } else { field }));
         if over_field && !(has_text && inside(clear, mouse)) {
-            *tip = Some("Type to find waypoints by name. Esc or x: clear".into());
+            *tip = Some(map_text(host, "search_tip", "Type to find waypoints by name. Esc or x: clear"));
         }
 
         let top = panel[1] + LIST_TOP;
         if count == 0 && self.inbox.is_empty() {
-            draw.text("Right-click the map", [panel[0] + 4.0, top + 2.0], 0xFFA0_A0A0, false);
+            draw.text(&map_text(host, "empty", "Right-click the map"), [panel[0] + 4.0, top + 2.0], 0xFFA0_A0A0, false);
         } else if inbox.is_empty() && order.is_empty() {
-            draw.text("No waypoint by that name", [panel[0] + 4.0, top + 2.0], 0xFFA0_A0A0, false);
+            draw.text(&map_text(host, "not_found", "No waypoint by that name"), [panel[0] + 4.0, top + 2.0], 0xFFA0_A0A0, false);
         }
         let total = inbox.len() + order.len();
         // More rows than fit: a scrollbar at the right edge, the rows a little narrower.
@@ -697,7 +703,7 @@ impl State {
                 let name = fit(draw, &wp.name, row[2] - 54.0);
                 draw.text(&name, [row[0] + 13.0, y + 2.0], 0xFF9F_F0F0, false);
                 let over_add = inside(add, mouse);
-                draw.text("Add", [add[0] + 2.0, y + 2.0], if over_add { 0xFFFF_FFFF } else { 0xFF55_FFFF }, false);
+                draw.text(&map_text(host, "add", "Add"), [add[0] + 2.0, y + 2.0], if over_add { 0xFFFF_FFFF } else { 0xFF55_FFFF }, false);
                 draw.text("x", [delete[0] + 3.0, y + 1.0], x_color, false);
                 hits.push((Hit::Inbox(wp.id, true), [row[0], y, row[2] - 12.0, ROW_H]));
                 hits.push((Hit::Inbox(wp.id, false), delete));
@@ -751,7 +757,7 @@ impl State {
             hits.push((Hit::RowBeam(wp.id), beam));
             hits.push((Hit::RowDelete(wp.id), delete));
             if over_delete {
-                *tip = Some("Delete this waypoint".into());
+                *tip = Some(map_text(host, "delete_tip", "Delete this waypoint"));
             } else if over_beam {
                 let all_off = if self.config.beams { "" } else { " (all beams are off on the bar)" };
                 *tip = Some(if wp.beam {

@@ -140,7 +140,7 @@ impl Radar {
     ) {
         self.calls = 0;
         self.ticks += 1;
-        if self.sprites.is_empty() {
+        if cfg.icons && self.sprites.is_empty() {
             self.sprites = (0..crate::faces::FACES.len()).map(crate::faces::sprites).collect();
         }
         self.blips.clear();
@@ -153,10 +153,13 @@ impl Radar {
         let max = [pos[0] + REACH, pos[1] + up, pos[2] + REACH];
         self.calls += 1;
         let Some(found) = level.entities_in(host, min, max) else { return };
-        let mut now = HashMap::with_capacity(found.len());
+        let mut now = HashMap::with_capacity(found.len().min(MOST));
         for entity in found {
             let id = entity.id();
-            if id == own || self.blips.len() >= MOST {
+            if self.blips.len() >= MOST {
+                break;
+            }
+            if id == own {
                 continue;
             }
             self.calls += 1;
@@ -174,13 +177,15 @@ impl Radar {
             }
             self.calls += 1;
             let Some(at) = entity.position(host) else { continue };
-            let name = if matches!(class, Class::Player | Class::Item) {
+            let name = if !cfg.hover && !cfg.icons {
+                String::new()
+            } else if matches!(class, Class::Player | Class::Item) {
                 self.calls += 1;
                 entity.name(host).unwrap_or_else(|| type_name.clone())
             } else {
                 type_name.clone()
             };
-            if class == Class::Item {
+            if cfg.icons && class == Class::Item {
                 icon = match self.items.get(&name) {
                     Some(known) => *known,
                     None => {
@@ -296,7 +301,24 @@ impl State {
                 let mut reach = 4.0;
                 let face = blip.face.filter(|_| icons && drawn < ICONS);
                 let item = blip.icon.filter(|_| drawn < ICONS);
-                if let Some(index) = face {
+                if !icons {
+                    // Distinct silhouettes even when the two mob colours look alike.
+                    let [x, y] = at;
+                    let c = 0xFF00_0000 | class.rgb();
+                    let s = size;
+                    match class {
+                        Class::Hostile => {
+                            draw.fill([x - 2.0*s, y - 0.5*s, 4.0*s, s], c);
+                            draw.fill([x - 0.5*s, y - 2.0*s, s, 4.0*s], c);
+                        }
+                        Class::Player => {
+                            draw.fill([x - 2.0*s, y - 2.0*s, 4.0*s, 4.0*s], c);
+                            draw.fill([x - s, y - s, 2.0*s, 2.0*s], 0xFF00_0000);
+                        }
+                        Class::Passive => draw.fill([x - s, y - s, 2.0*s, 2.0*s], c),
+                        Class::Item => draw.fill([x - 1.5*s, y - 0.5*s, 3.0*s, s], c),
+                    }
+                } else if let Some(index) = face {
                     let side = (5.0 + size * 3.0).round();
                     let [fw, fh] = self.draw_face(draw, index, at, side, 0xFFFF_FFFF).unwrap_or_else(|| {
                         gfx::dot(draw, at, class.rgb(), size);

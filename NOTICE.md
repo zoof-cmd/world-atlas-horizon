@@ -5,5 +5,5 @@ Original World Atlas 0.4.1 and resources by publicusr, copyright (c) 2026 public
 
 Distributed under the [MIT license](LICENSE). The upstream project is already a Rust/WASM
 Horizon mod. This package carries its Rust modules and `atlas-explore` crate as a native mod
-pinned to Horizon `83fb8bb8165b996689d031a7b962da7b6cabf180`; it is not a Java translation.
-Horizon Core API is a separate LGPL dependency.
+pinned to Horizon `90b0715334369c29a0ce3ad94cbcfaa97a7435f5`; it is not a Java translation.
+World Atlas 0.4.2 uses Horizon's SDK directly.

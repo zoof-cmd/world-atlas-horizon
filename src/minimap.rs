@@ -46,6 +46,28 @@ pub struct Hud {
     pub mini_rect: Option<[f32; 4]>,
 }
 
+/// Coalesce adjacent scanlines without changing the circular mask.
+fn circle_bands(side: f32) -> impl Iterator<Item = (f32, f32, f32)> {
+    let r = side / 2.0;
+    let width = move |row: i32| {
+        let v = row as f32 + 0.5 - r;
+        (r * r - v * v).max(0.0).sqrt().round()
+    };
+    let mut row = 0;
+    std::iter::from_fn(move || {
+        if row >= side as i32 {
+            return None;
+        }
+        let first = row;
+        let half = width(row);
+        row += 1;
+        while row < side as i32 && width(row) == half {
+            row += 1;
+        }
+        Some((first as f32, (row - first) as f32, half))
+    })
+}
+
 /// Part `src` of the minimap's image (`w` x `h` texels) drawn into `dst`, cut to what the image
 /// holds: past it the slot shows somebody else's picture (only for the frame or two a larger
 /// image takes to come).
@@ -219,14 +241,17 @@ impl State {
         let since = if old.is_some() { self.now.saturating_sub(old_at) } else { u64::MAX };
         // New terrain a few times a second. And now and then regardless: the slot is shared,
         // so another mod's picture, or a resource reload, may have replaced this one.
-        let paint = urgent || (old_revision != revision && since >= 250) || (!soft && since >= REPAINT);
+        let interval = if self.config.low_end { 500 } else { 250 };
+        let paint = urgent || (old_revision != revision && since >= interval) || (!soft && since >= REPAINT);
         if paint {
             // What is stored for the frame is read first, so a layer switched to comes in whole;
             // the picture of the one left stays up for the frame or two that may take.
             let start = host.millis();
             let (min, max) = frame.blocks();
             let store = if look.cave.is_some() { &mut self.cave } else { &mut self.surface };
-            if !store.load_area(min, max, || host.millis().saturating_sub(start) < 30) {
+            let budget = if self.config.low_end { 2 } else { 6 };
+            let mut first = true;
+            if !store.load_area(min, max, || std::mem::take(&mut first) || host.millis().saturating_sub(start) < budget) {
                 if soft {
                     self.refresh_soft(host, player, look);
                 }
@@ -348,20 +373,16 @@ impl State {
                 let sx = ((player.pos[0] - f64::from(f.x0)) as f32) / step - across / 2.0;
                 let sz = ((player.pos[2] - f64::from(f.z0)) as f32) / step - across / 2.0;
                 if cfg.round {
-                    // A row a GUI pixel high at a time, as wide as the circle is there, on a
-                    // rim one pixel wider.
                     let (r, per) = (side / 2.0, across / side);
-                    for row in 0..side as i32 {
-                        let v = row as f32 + 0.5 - r;
-                        let half = (r * r - v * v).max(0.0).sqrt().round();
+                    for (row, height, half) in circle_bands(side) {
                         if half < 1.0 {
                             continue;
                         }
-                        let (left, top) = (center[0] - half, y + row as f32);
-                        draw.fill([left - 1.0, top, half * 2.0 + 2.0, 1.0], FRAME_COLOR);
-                        draw.fill([left, top, half * 2.0, 1.0], UNSEEN_COLOR);
-                        let src = [sx + (r - half) * per, sz + row as f32 * per, half * 2.0 * per, per];
-                        sprite_within(draw, f.w, f.h, src, [left, top, half * 2.0, 1.0]);
+                        let (left, top) = (center[0] - half, y + row);
+                        draw.fill([left - 1.0, top, half * 2.0 + 2.0, height], FRAME_COLOR);
+                        draw.fill([left, top, half * 2.0, height], UNSEEN_COLOR);
+                        let src = [sx + (r - half) * per, sz + row * per, half * 2.0 * per, height * per];
+                        sprite_within(draw, f.w, f.h, src, [left, top, half * 2.0, height]);
                     }
                     draw.fill([center[0] - 4.0, y - 1.0, 8.0, 1.0], FRAME_COLOR);
                     draw.fill([center[0] - 4.0, y + side, 8.0, 1.0], FRAME_COLOR);
@@ -412,8 +433,8 @@ impl State {
         // face is wider than a diamond).
         // The tracked one and the nearest, as many as fit a frame: each is several draw calls.
         let until = host.millis() + crate::DRAW_WORK_MS;
-        for (n, (_, w)) in self.here_nearest([player.pos[0], player.pos[2]]).into_iter().enumerate() {
-            if n >= crate::MINIMAP_WAYPOINTS || (n % 16 == 15 && host.millis() >= until) {
+        for (n, (_, w)) in self.here_nearest([player.pos[0], player.pos[2]], crate::MINIMAP_WAYPOINTS).enumerate() {
+            if n % 16 == 15 && host.millis() >= until {
                 break;
             }
             let o = offset(f64::from(w.pos[0]) + 0.5, f64::from(w.pos[2]) + 0.5);
@@ -488,7 +509,7 @@ impl State {
         // pile up, and each one costs the frame time.
         let from = [cam.position[0], cam.position[2]];
         let until = host.millis() + crate::DRAW_WORK_MS;
-        for (n, (_, wp)) in self.here_nearest(from).into_iter().enumerate() {
+        for (n, (_, wp)) in self.here_nearest(from, usize::MAX).enumerate() {
             if later.len() >= crate::LABELS_MAX || (n % 16 == 15 && host.millis() >= until) {
                 break;
             }
@@ -556,6 +577,24 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bands_cover_the_original_circle_without_gaps() {
+        for side in 48..=440 {
+            let mut next = 0;
+            let r = side as f32 / 2.0;
+            for (start, height, half) in circle_bands(side as f32) {
+                assert_eq!(start as i32, next);
+                for _ in 0..height as i32 {
+                    let v = next as f32 + 0.5 - r;
+                    assert_eq!(half, (r * r - v * v).sqrt().round());
+                    next += 1;
+                }
+            }
+            assert_eq!(next, side);
+        }
+        eprintln!("96px bands: {}", circle_bands(96.0).count());
+    }
 
     #[test]
     fn the_turning_map_needs_its_diagonal() {

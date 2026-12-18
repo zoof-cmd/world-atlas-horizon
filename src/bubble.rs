@@ -26,6 +26,41 @@ const PICKER_W: f32 = 166.0;
 const PICKER_H: f32 = 130.0;
 const PICKER_GAP: f32 = 3.0;
 
+/// One line of the bubble's words: the game's language when it has the key, else `english`.
+fn words(host: &dyn ClientHost, key: &str, english: &str) -> String {
+    host.translate(&format!("world_atlas.edit.{key}")).unwrap_or_else(|| english.to_string())
+}
+
+/// Fills the `{name}` places of a translated line in one pass: a value that itself looks like a
+/// place stays as typed, and no character is cut in half (the line and the values are UTF-8).
+fn fill(template: &str, values: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(at) = rest.find('{') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let Some(end) = after.find('}') else {
+            // An unclosed brace: as it stands.
+            out.push('{');
+            rest = after;
+            continue;
+        };
+        match values.iter().find(|(name, _)| *name == &after[..end]) {
+            Some((_, value)) => {
+                out.push_str(value);
+                rest = &after[end + 1..];
+            }
+            None => {
+                // Not one of ours: the brace stays, the rest is looked at again.
+                out.push('{');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// What a button of the bubble does to its waypoint.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Act {
@@ -223,8 +258,9 @@ fn bubble_button(draw: &mut dyn DrawContext, r: [f32; 4], label: &str, lit: bool
         // A thin light edge on top marks the switch that is on.
         draw.fill([r[0], r[1], r[2], 1.0], 0xFF6A_58C8);
     }
-    let tw = draw.text_width(label);
-    draw.text(label, [(r[0] + (r[2] - tw) / 2.0).round(), r[1] + 2.0], color, false);
+    let label = gfx::fit(draw, label, r[2] - 4.0);
+    let tw = draw.text_width(&label);
+    draw.text(&label, [(r[0] + (r[2] - tw) / 2.0).round(), r[1] + 2.0], color, false);
 }
 
 impl State {
@@ -313,44 +349,95 @@ impl State {
     }
 
     /// An action's label and the status line's words for it, and whether it can be used.
-    fn action_words(&self, act: Act, w: &Waypoint) -> (&'static str, String, bool) {
+    fn action_words(&self, host: &dyn ClientHost, act: Act, w: &Waypoint) -> (String, String, bool) {
         match act {
-            Act::Move => ("Move here", "Move this waypoint to where you stand".into(), true),
-            Act::Hide if w.hidden => ("Show", "Show it on the maps and in the world again".into(), true),
-            Act::Hide => ("Hide", "Keep it in the list, off the maps and the world".into(), true),
-            Act::Track if w.tracked => ("Untrack", "Stop the direction arrow".into(), true),
-            Act::Track => ("Track", "Point the direction arrow at the top of the screen to it".into(), true),
+            Act::Move => (
+                words(host, "move", "Move here"),
+                words(host, "move_tip", "Move this waypoint to where you stand"),
+                true,
+            ),
+            Act::Hide if w.hidden => (
+                words(host, "show", "Show"),
+                words(host, "show_tip", "Show it on the maps and in the world again"),
+                true,
+            ),
+            Act::Hide => (
+                words(host, "hide", "Hide"),
+                words(host, "hide_tip", "Keep it in the list, off the maps and the world"),
+                true,
+            ),
+            Act::Track if w.tracked => (
+                words(host, "untrack", "Untrack"),
+                words(host, "untrack_tip", "Stop the direction arrow"),
+                true,
+            ),
+            Act::Track => (
+                words(host, "track", "Track"),
+                words(host, "track_tip", "Point the direction arrow at the top of the screen to it"),
+                true,
+            ),
             Act::Link => match waypoints::linked(w.pos, &w.dim) {
-                Some((p, dim)) => (
-                    "Link",
-                    format!(
-                        "Create linked waypoint in the {} at {} {} {} (portal planning)",
-                        waypoints::dim_label(dim),
-                        p[0],
-                        p[1],
-                        p[2]
-                    ),
-                    true,
+                Some((p, dim)) => {
+                    let (x, y, z) = (p[0].to_string(), p[1].to_string(), p[2].to_string());
+                    let dim = waypoints::dim_label(dim);
+                    (
+                        words(host, "link", "Link"),
+                        fill(
+                            &words(host, "link_tip", "Create linked waypoint in the {dim} at {x} {y} {z} (portal planning)"),
+                            &[("dim", &dim), ("x", &x), ("y", &y), ("z", &z)],
+                        ),
+                        true,
+                    )
+                }
+                None => (
+                    words(host, "link", "Link"),
+                    words(host, "link_only_dimensions_tip", "Only between the Overworld and the Nether"),
+                    false,
                 ),
-                None => ("Link", "Only between the Overworld and the Nether".into(), false),
             },
-            Act::Share => ("Share", format!("Send to chat: {}", waypoints::share_line(w)), true),
-            Act::Delete => ("Delete", "Delete this waypoint".into(), true),
+            Act::Share => (
+                words(host, "share", "Share"),
+                fill(&words(host, "share_tip", "Send to chat: {line}"), &[("line", &waypoints::share_line(w))]),
+                true,
+            ),
+            Act::Delete => (
+                words(host, "delete", "Delete"),
+                words(host, "delete_tip", "Delete this waypoint"),
+                true,
+            ),
         }
     }
 
     /// A switch's label and the status line's words for it.
-    fn switch_words(&self, switch: Switch, edit: &Edit) -> (&'static str, String) {
-        let all_off = if self.config.beams { "" } else { " (all beams are off on the map's bar)" };
+    fn switch_words(&self, host: &dyn ClientHost, switch: Switch, edit: &Edit) -> (String, String) {
+        let all_off = if self.config.beams {
+            String::new()
+        } else {
+            words(host, "beams_off_hint", " (all beams are off on the map's bar)")
+        };
         match (switch, edit.beam, edit.temporary) {
-            (Switch::Beam, true, _) => ("Beam: On", format!("Beam on: a coloured beam stands here in the world. Click to hide it{all_off}")),
-            (Switch::Beam, false, _) => ("Beam: Off", format!("Beam off: no beam in the world for this one. Click to show it{all_off}")),
-            (Switch::Temporary, _, true) => {
-                ("Temporary: On", "Temporary: it deletes itself when you get within 3 blocks of it".into())
-            }
-            (Switch::Temporary, _, false) => {
-                ("Temporary: Off", "Make it temporary: it deletes itself when you get there".into())
-            }
+            (Switch::Beam, true, _) => (
+                words(host, "beam_on", "Beam: On"),
+                fill(
+                    &words(host, "beam_on_tip", "Beam on: a coloured beam stands here in the world. Click to hide it{all_off}"),
+                    &[("all_off", &all_off)],
+                ),
+            ),
+            (Switch::Beam, false, _) => (
+                words(host, "beam_off", "Beam: Off"),
+                fill(
+                    &words(host, "beam_off_tip", "Beam off: no beam in the world for this one. Click to show it{all_off}"),
+                    &[("all_off", &all_off)],
+                ),
+            ),
+            (Switch::Temporary, _, true) => (
+                words(host, "temporary_on", "Temporary: On"),
+                words(host, "temporary_on_tip", "Temporary: it deletes itself when you get within 3 blocks of it"),
+            ),
+            (Switch::Temporary, _, false) => (
+                words(host, "temporary_off", "Temporary: Off"),
+                words(host, "temporary_off_tip", "Make it temporary: it deletes itself when you get there"),
+            ),
         }
     }
 
@@ -367,11 +454,11 @@ impl State {
         } else {
             // Nothing was aimed at: a plain box that says where the waypoint goes.
             gfx::bubble(draw, p, None);
-            let words = "Where you stand";
-            let tw = draw.text_width(words);
+            let label = words(host, "where_you_stand", "Where you stand");
+            let tw = draw.text_width(&label);
             let x = (p[0] + (p[2] - tw) / 2.0).round();
             draw.fill([x - 4.0, p[1] + p[3], tw + 8.0, 11.0], gfx::BUBBLE_BG);
-            draw.text(words, [x, p[1] + p[3] + 1.0], 0xFFC8_C8D8, false);
+            draw.text(&label, [x, p[1] + p[3] + 1.0], 0xFFC8_C8D8, false);
         }
         // The typing goes to the picker's search while it is open: no caret here then.
         let blink = !picking && (self.now / 300).is_multiple_of(2);
@@ -394,7 +481,7 @@ impl State {
             draw.fill([cx, ty - 1.0, 1.0, 10.0], 0xFFD0_D0D0);
         }
         if inside(f, mouse) {
-            tip_line = Some("The name: type it".to_string());
+            tip_line = Some(words(host, "name_tip", "The name: type it"));
         }
 
         // X Y Z.
@@ -426,9 +513,12 @@ impl State {
             }
             if inside(r, mouse) {
                 tip_line = Some(if bad {
-                    "Not a number: type a whole number (a minus in front for below zero)".to_string()
+                    words(host, "xyz_bad_tip", "Not a number: type a whole number (a minus in front for below zero)")
                 } else {
-                    format!("{}: click and type it. Tab: next field, Enter: save", ["X", "Y", "Z"][axis])
+                    fill(
+                        &words(host, "xyz_tip", "{axis}: click and type it. Tab: next field, Enter: save"),
+                        &[("axis", ["X", "Y", "Z"][axis])],
+                    )
                 });
             }
         }
@@ -453,9 +543,9 @@ impl State {
         gfx::waypoint_icon(draw, &look, [slot[0] + slot[2] / 2.0, slot[1] + slot[3] / 2.0], 4.0, false);
         if hot {
             tip_line = Some(if picking {
-                "Icon: click to close the picker".to_string()
+                words(host, "icon_tip_open", "Icon: click to close the picker")
             } else {
-                "Icon: click to choose a shape, an item or a mob's face".to_string()
+                words(host, "icon_tip_closed", "Icon: click to choose a shape, an item or a mob's face")
             });
         }
 
@@ -467,9 +557,9 @@ impl State {
                 Switch::Temporary => edit.temporary,
             };
             let hot = inside(r, mouse);
-            let (label, words) = self.switch_words(sw, edit);
+            let (label, words) = self.switch_words(host, sw, edit);
             let color = if hot { 0xFFFF_FFFF } else if on { 0xFFE8_E8F8 } else { 0xFF90_90A8 };
-            bubble_button(draw, r, label, on, hot, color);
+            bubble_button(draw, r, &label, on, hot, color);
             if hot {
                 tip_line = Some(words);
             }
@@ -479,7 +569,7 @@ impl State {
         if let Some(wp) = edit.target.and_then(|id| self.by_id(id)) {
             for (i, act) in ACTS.into_iter().enumerate() {
                 let r = action(p, i);
-                let (label, words, usable) = self.action_words(act, wp);
+                let (label, words, usable) = self.action_words(host, act, wp);
                 let hot = usable && inside(r, mouse);
                 let lit = matches!(act, Act::Hide if wp.hidden) || matches!(act, Act::Track if wp.tracked);
                 let color = match (usable, act, hot) {
@@ -488,7 +578,7 @@ impl State {
                     (_, _, true) => 0xFFFF_FFFF,
                     _ => 0xFFC8_C8D8,
                 };
-                bubble_button(draw, r, label, lit, hot, color);
+                bubble_button(draw, r, &label, lit, hot, color);
                 if inside(r, mouse) {
                     tip_line = Some(words);
                 }
@@ -797,6 +887,12 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translation_placeholders_keep_user_text_and_unicode() {
+        assert_eq!(fill("Точка {name}: {x}", &[("name", "Дом {x}"), ("x", "-5")]), "Точка Дом {x}: -5");
+        assert_eq!(fill("Текст {missing} {", &[]), "Текст {missing} {");
+    }
 
     #[test]
     fn the_fields_take_numbers_only() {

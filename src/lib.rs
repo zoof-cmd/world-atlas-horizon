@@ -204,6 +204,7 @@ pub(crate) enum Mode {
 /// The settings as the last tick read them.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Config {
+    low_end: bool,
     minimap: bool,
     size: f32,
     /// Blocks per GUI pixel on the minimap.
@@ -246,6 +247,7 @@ pub(crate) struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            low_end: false,
             minimap: true,
             size: 96.0,
             scale: 1.0,
@@ -280,7 +282,8 @@ impl Default for Config {
 }
 
 /// The on/off settings: key and default.
-const TOGGLES: [(&str, bool); 21] = [
+const TOGGLES: [(&str, bool); 22] = [
+    ("low_end", false),
     ("radar_hover", true),
     ("minimap", true),
     ("minimap_round", false),
@@ -316,6 +319,7 @@ fn settings() -> Vec<SettingSpec> {
     };
     let mut list = vec![
         toggle("minimap"),
+        toggle("low_end"),
         SettingSpec::range("minimap_size", label("minimap_size"), 48.0, 200.0, 8.0, 96.0)
             .tooltip("world_atlas.setting.minimap_size.tooltip"),
         choice("minimap_zoom", &["4x", "2x", "1x", "half", "quarter"], 2),
@@ -890,13 +894,15 @@ impl State {
         let d = Config::default();
         let on = |key: &str, default: bool| host.setting_bool(key).unwrap_or(default);
         let zoom = host.setting_choice("minimap_zoom").unwrap_or(2) as usize;
+        let low_end = on("low_end", false);
         self.config = Config {
+            low_end,
             minimap: on("minimap", d.minimap),
             size: host.setting_f64("minimap_size").map_or(d.size, |s| s as f32),
             scale: MINIMAP_ZOOMS.get(zoom).copied().unwrap_or(1.0),
             corner: host.setting_choice("minimap_corner").unwrap_or(0),
-            round: on("minimap_round", d.round),
-            rotate: on("minimap_rotate", d.rotate),
+            round: !low_end && on("minimap_round", d.round),
+            rotate: !low_end && on("minimap_rotate", d.rotate),
             coords: on("coords", d.coords),
             other_coords: on("other_coords", d.other_coords),
             mode: match host.setting_choice("layer") {
@@ -909,7 +915,7 @@ impl State {
             passive: on("radar_passive", d.passive),
             players: on("radar_players", d.players),
             items: on("radar_items", d.items),
-            icons: host.setting_choice("radar_style").unwrap_or(0) == 0,
+            icons: !low_end && host.setting_choice("radar_style").unwrap_or(0) == 0,
             hover: on("radar_hover", d.hover),
             beams: on("beams", d.beams),
             beam_near: BEAM_NEAR.get(host.setting_choice("beam_near").unwrap_or(2) as usize).copied().unwrap_or(d.beam_near),
@@ -974,16 +980,22 @@ impl State {
 
     /// [`here`](Self::here), the tracked one first, then nearest `from` (x, z) first: for views
     /// that draw only as many as a frame has time for.
-    fn here_nearest(&self, from: [f64; 2]) -> Vec<(usize, &Waypoint)> {
-        let mut list: Vec<(f64, (usize, &Waypoint))> = self
+    fn here_nearest(&self, from: [f64; 2], limit: usize) -> impl Iterator<Item = (usize, &Waypoint)> {
+        let mut list: Vec<(f64, usize)> = self
             .here()
             .map(|(i, w)| {
                 let (dx, dz) = (f64::from(w.pos[0]) + 0.5 - from[0], f64::from(w.pos[2]) + 0.5 - from[1]);
-                (if w.tracked { -1.0 } else { dx * dx + dz * dz }, (i, w))
+                (if w.tracked { -1.0 } else { dx * dx + dz * dz }, i)
             })
             .collect();
-        list.sort_by(|a, b| a.0.total_cmp(&b.0));
-        list.into_iter().map(|(_, e)| e).collect()
+        // Break ties by original index, including ties across the selection boundary.
+        let order = |a: &(f64, usize), b: &(f64, usize)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
+        if list.len() > limit {
+            list.select_nth_unstable_by(limit, order);
+            list.truncate(limit);
+        }
+        list.sort_unstable_by(order);
+        list.into_iter().map(|(_, i)| (i, &self.waypoints[i]))
     }
 
     fn add_waypoint(&mut self, host: &dyn ClientHost, waypoint: Waypoint) {
@@ -1187,7 +1199,7 @@ impl State {
             self.scan_cave.run(host, level, &mut self.cave, &mut self.legend, center, 2, 0);
         }
         // The cave layer stays open while the surface is shown: walking back in finds it.
-        let (fresh, again) = if cave { (2, 4) } else { (5, 8) };
+        let (fresh, again) = if self.config.low_end { (2, 2) } else if cave { (2, 4) } else { (5, 8) };
         self.scan_surface.until = self.until;
         self.scan_surface.run(host, level, &mut self.surface, &mut self.legend, center, fresh, again);
     }
@@ -1353,7 +1365,11 @@ impl Hooks for Atlas {
             mk.mark(host, "scan");
             let cfg = st.config;
             let cave = st.shown_cave();
-            st.radar.tick(host, level, pos, entity.id(), &cfg, cave);
+            if (cfg.minimap && !st.hud.hidden) || !matches!(st.ui, Ui::Closed) {
+                st.radar.tick(host, level, pos, entity.id(), &cfg, cave);
+            } else {
+                st.radar.clear();
+            }
             mk.mark(host, "radar");
             let query = overlays::OverlayQuery {
                 dimension: &st.dim,
@@ -1915,6 +1931,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nearest_matches_stable_order() {
+        let mut st = State::default();
+        for i in 0..4096 {
+            let mut w = Waypoint::new("W", [(i * 83) % 113, 64, i % 17], 0, st.dim.clone());
+            w.tracked = i == 3999;
+            w.hidden = i % 11 == 0;
+            st.waypoints.push(w);
+        }
+        let mut reference: Vec<_> = st.here().collect();
+        reference.sort_by_key(|(_, w)| (!w.tracked, w.pos[0].pow(2) + w.pos[2].pow(2)));
+        for limit in [0, 1, 64, reference.len(), usize::MAX] {
+            let got = st.here_nearest([0.5, 0.5], limit);
+            assert!(got.map(|e| e.0).eq(reference.iter().take(limit).map(|e| e.0)));
+        }
+    }
+
+    #[test]
     fn every_setting_is_one_the_game_takes() {
         let list = settings();
         for setting in &list {
@@ -1927,12 +1960,16 @@ mod tests {
 
     #[test]
     fn every_setting_has_its_words() {
-        let lang = include_str!("../assets/world_atlas/lang/en_us.json");
-        for setting in settings() {
-            assert!(lang.contains(&format!("\"world_atlas.setting.{}\"", setting.key)), "{}", setting.key);
-        }
-        for key in [KEY_MINIMAP, KEY_MAP, KEY_WAYPOINT, KEY_WAYPOINT_TEMP, KEY_ZOOM_IN, KEY_ZOOM_OUT, KEY_ENLARGE] {
-            assert!(lang.contains(&format!("\"key.world_atlas.{key}\"")));
+        for (language, lang) in [
+            ("en_us", include_str!("../assets/world_atlas/lang/en_us.json")),
+            ("ru_ru", include_str!("../assets/world_atlas/lang/ru_ru.json")),
+        ] {
+            for setting in settings() {
+                assert!(lang.contains(&format!("\"world_atlas.setting.{}\"", setting.key)), "{language}: {}", setting.key);
+            }
+            for key in [KEY_MINIMAP, KEY_MAP, KEY_WAYPOINT, KEY_WAYPOINT_TEMP, KEY_ZOOM_IN, KEY_ZOOM_OUT, KEY_ENLARGE] {
+                assert!(lang.contains(&format!("\"key.world_atlas.{key}\"")), "{language}: {key}");
+            }
         }
     }
 
